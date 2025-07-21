@@ -1,78 +1,53 @@
 #!/usr/bin/env bash
-#
-# vm_connect.sh — Git Bash wrapper using creds in ~/.ssh/creds_enc + plink.exe
-#
-# Requirements:
-#   • Git for Windows (ssh, openssl available)
-#   • plink.exe (PuTTY) somewhere in your PATH
+set -e
 
-set -euo pipefail
+# ====== CONFIGURATION ======
+BASE_URL="https://repo.example.com/repository/releases/com/example"  # <-- group base URL
+YML_FILE="artifacts.yml"
+OUTPUT_FILE="output.csv"
 
-CREDS_FILE="${HOME}/.ssh/creds_enc"
+# Hardcoded libraries to check
+LIB1="spring-boot-starter-web"
+LIB2="commons-lang3"
 
-# — 1) Create creds_enc if missing —
-if [ ! -f "$CREDS_FILE" ]; then
-  read -p "No credentials file at $CREDS_FILE. Create it now? (y/n) " yn
-  case "$yn" in
-    [Yy]*)
-      read -p "SSH username: " NEW_USER
-      read -s -p "SSH password: " NEW_PASS; echo
-      read -s -p "Passphrase to encrypt creds: " ENC_PASS; echo
+# CSV Header
+echo "executable_jar,${LIB1}_version,${LIB2}_version" > "$OUTPUT_FILE"
 
-      mkdir -p "${HOME}/.ssh"
-      chmod 700 "${HOME}/.ssh"
-      openssl enc -aes-256-cbc -salt \
-        -pass pass:"$ENC_PASS" \
-        -out "$CREDS_FILE" <<EOF
-$NEW_USER:$NEW_PASS
-EOF
-      chmod 600 "$CREDS_FILE"
-      echo "→ Created encrypted credentials at $CREDS_FILE"
-      ;;
-    *)
-      echo "Aborted; credentials file is required." >&2
-      exit 1
-      ;;
-  esac
-fi
+# ====== SCRIPT START ======
+while IFS=":" read -r name version; do
+  # Remove spaces
+  name=$(echo "$name" | xargs)
+  version=$(echo "$version" | xargs)
 
-# — 2) Decrypt once —
-read -s -p "Passphrase to unlock $CREDS_FILE: " FILE_PASS; echo
-CREDS=$(openssl enc -aes-256-cbc -d \
-         -in "$CREDS_FILE" \
-         -pass pass:"$FILE_PASS") \
-       || { echo "ERROR: bad passphrase"; exit 2; }
+  # Skip empty or commented lines
+  [[ -z "$name" || "$name" == \#* ]] && continue
 
-USER=${CREDS%%:*}
-PASSWORD=${CREDS#*:}
+  # Remove trailing "_version" and replace underscores with dashes
+  artifact=$(echo "$name" | sed 's/_version$//' | tr '_' '-')
 
-# — 3) Ensure plink.exe is in PATH —
-if ! command -v plink.exe &>/dev/null; then
-  echo "ERROR: plink.exe not found in PATH. Download PuTTY's plink.exe and add it to PATH." >&2
-  exit 3
-fi
+  # Construct JAR name and URL
+  JAR_FILE="${artifact}-${version}.jar"
+  URL="${BASE_URL}/${artifact}/${version}/${JAR_FILE}"
 
-# — 4) Loop for multiple connections —
-while true; do
-  read -p $'\nEnter host (or type "quit" to exit): ' HOST
-  [[ "$HOST" == "quit" ]] && { echo "Goodbye."; break; }
+  echo "Downloading $JAR_FILE from $URL..."
+  curl -s -o "$JAR_FILE" "$URL" || true
 
-  read -p 'Initial command to run (leave blank to skip): ' INIT_CMD
-
-  echo "Connecting to $HOST..."
-
-  if [ -n "$INIT_CMD" ]; then
-    # Run init command, then drop you into an interactive bash shell
-    plink.exe -ssh -pw "$PASSWORD" -t \
-      -o "StrictHostKeyChecking=ask" \
-      "$USER@$HOST" \
-      "$INIT_CMD; exec bash --login"
-  else
-    # Pure interactive login
-    plink.exe -ssh -pw "$PASSWORD" -t \
-      -o "StrictHostKeyChecking=ask" \
-      "$USER@$HOST"
+  if [[ ! -s "$JAR_FILE" ]]; then
+    echo "${JAR_FILE},NOT FOUND,NOT FOUND" >> "$OUTPUT_FILE"
+    continue
   fi
 
-  echo "=== Disconnected from $HOST ==="
-done
+  # Extract BOOT-INF/lib library list
+  LIB_LIST=$(unzip -l "$JAR_FILE" | grep "BOOT-INF/lib" | awk '{print $4}' | sed 's#.*/##')
+
+  # Get versions
+  LIB1_VER=$(echo "$LIB_LIST" | grep "$LIB1" | sed -E "s/.*${LIB1}-([0-9][^.]*)\.jar/\1/" | head -n1)
+  LIB2_VER=$(echo "$LIB_LIST" | grep "$LIB2" | sed -E "s/.*${LIB2}-([0-9][^.]*)\.jar/\1/" | head -n1)
+
+  [[ -z "$LIB1_VER" ]] && LIB1_VER="NOT FOUND"
+  [[ -z "$LIB2_VER" ]] && LIB2_VER="NOT FOUND"
+
+  echo "${JAR_FILE},${LIB1_VER},${LIB2_VER}" >> "$OUTPUT_FILE"
+done < "$YML_FILE"
+
+echo "Done. CSV saved to $OUTPUT_FILE"
