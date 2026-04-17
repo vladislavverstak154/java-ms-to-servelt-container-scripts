@@ -1,53 +1,92 @@
-#!/usr/bin/env bash
-set -e
+import com.ibm.mq.MQEnvironment;
+import com.ibm.mq.MQException;
+import com.ibm.mq.MQQueueManager;
+import com.ibm.mq.constants.CMQC;
+import com.ibm.mq.headers.pcf.PCFMessage;
+import com.ibm.mq.headers.pcf.PCFMessageAgent;
 
-# ====== CONFIGURATION ======
-BASE_URL="https://repo.example.com/repository/releases/com/example"  # <-- group base URL
-YML_FILE="artifacts.yml"
-OUTPUT_FILE="output.csv"
+public class IbmMqTlsVersionCheck {
 
-# Hardcoded libraries to check
-LIB1="spring-boot-starter-web"
-LIB2="commons-lang3"
+    public static void main(String[] args) throws Exception {
+        // ---- Connection details ----
+        String host = "mq.example.com";
+        int port = 1414;
+        String channel = "APP.SVRCONN";
+        String queueManager = "QM1";
+        String user = "appuser";
+        String password = "secret";
 
-# CSV Header
-echo "executable_jar,${LIB1}_version,${LIB2}_version" > "$OUTPUT_FILE"
+        // ---- TLS details ----
+        // Must match the channel's SSLCIPH/compatible cipher mapping
+        String cipherSuite = "TLS_RSA_WITH_AES_256_CBC_SHA256";
 
-# ====== SCRIPT START ======
-while IFS=":" read -r name version; do
-  # Remove spaces
-  name=$(echo "$name" | xargs)
-  version=$(echo "$version" | xargs)
+        // Truststore containing signer/CA certificate for the MQ server certificate
+        System.setProperty("javax.net.ssl.trustStore", "/opt/app/certs/truststore.jks");
+        System.setProperty("javax.net.ssl.trustStorePassword", "changeit");
 
-  # Skip empty or commented lines
-  [[ -z "$name" || "$name" == \#* ]] && continue
+        // If the channel requires mutual TLS, also set keystore:
+        // System.setProperty("javax.net.ssl.keyStore", "/opt/app/certs/keystore.jks");
+        // System.setProperty("javax.net.ssl.keyStorePassword", "changeit");
 
-  # Remove trailing "_version" and replace underscores with dashes
-  artifact=$(echo "$name" | sed 's/_version$//' | tr '_' '-')
+        MQQueueManager qmgr = null;
+        PCFMessageAgent agent = null;
 
-  # Construct JAR name and URL
-  JAR_FILE="${artifact}-${version}.jar"
-  URL="${BASE_URL}/${artifact}/${version}/${JAR_FILE}"
+        try {
+            // ---- Base MQ client connection configuration ----
+            MQEnvironment.hostname = host;
+            MQEnvironment.port = port;
+            MQEnvironment.channel = channel;
+            MQEnvironment.userID = user;
+            MQEnvironment.password = password;
+            MQEnvironment.sslCipherSuite = cipherSuite;
 
-  echo "Downloading $JAR_FILE from $URL..."
-  curl -s -o "$JAR_FILE" "$URL" || true
+            // Connect over client transport (TLS is used because sslCipherSuite is set
+            // and the JSSE truststore/keystore are configured).
+            qmgr = new MQQueueManager(queueManager);
 
-  if [[ ! -s "$JAR_FILE" ]]; then
-    echo "${JAR_FILE},NOT FOUND,NOT FOUND" >> "$OUTPUT_FILE"
-    continue
-  fi
+            // PCFMessageAgent maintains a connection and can send PCF requests
+            agent = new PCFMessageAgent(qmgr);
 
-  # Extract BOOT-INF/lib library list
-  LIB_LIST=$(unzip -l "$JAR_FILE" | grep "BOOT-INF/lib" | awk '{print $4}' | sed 's#.*/##')
+            // Inquire queue manager
+            PCFMessage request = new PCFMessage(CMQC.MQCMD_INQUIRE_Q_MGR);
+            PCFMessage[] responses = agent.send(request);
 
-  # Get versions
-  LIB1_VER=$(echo "$LIB_LIST" | grep "$LIB1" | sed -E "s/.*${LIB1}-([0-9][^.]*)\.jar/\1/" | head -n1)
-  LIB2_VER=$(echo "$LIB_LIST" | grep "$LIB2" | sed -E "s/.*${LIB2}-([0-9][^.]*)\.jar/\1/" | head -n1)
+            if (responses == null || responses.length == 0) {
+                throw new IllegalStateException("No response received for MQCMD_INQUIRE_Q_MGR");
+            }
 
-  [[ -z "$LIB1_VER" ]] && LIB1_VER="NOT FOUND"
-  [[ -z "$LIB2_VER" ]] && LIB2_VER="NOT FOUND"
+            PCFMessage response = responses[0];
 
-  echo "${JAR_FILE},${LIB1_VER},${LIB2_VER}" >> "$OUTPUT_FILE"
-done < "$YML_FILE"
+            String rawVersion = response.getStringParameterValue(CMQC.MQCA_VERSION).trim();
+            int commandLevel = response.getIntParameterValue(CMQC.MQIA_COMMAND_LEVEL);
 
-echo "Done. CSV saved to $OUTPUT_FILE"
+            System.out.println("Connected successfully to queue manager: " + queueManager);
+            System.out.println("Remote MQ version (raw): " + rawVersion);
+            System.out.println("Remote MQ version (parsed): " + parseMqVersion(rawVersion));
+            System.out.println("Remote MQ command level: " + commandLevel);
+
+        } catch (MQException e) {
+            System.err.println("MQ error. CompletionCode=" + e.completionCode
+                    + ", ReasonCode=" + e.reasonCode);
+            throw e;
+        } finally {
+            if (agent != null) {
+                try { agent.disconnect(); } catch (Exception ignored) {}
+            }
+            if (qmgr != null) {
+                try { qmgr.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static String parseMqVersion(String v) {
+        if (v == null || v.length() != 8) {
+            return "unknown (" + v + ")";
+        }
+        // VVRRMMFF => version.release.maintenance.fix
+        return Integer.parseInt(v.substring(0, 2)) + "."
+             + Integer.parseInt(v.substring(2, 4)) + "."
+             + Integer.parseInt(v.substring(4, 6)) + "."
+             + Integer.parseInt(v.substring(6, 8));
+    }
+}
